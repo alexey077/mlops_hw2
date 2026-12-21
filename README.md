@@ -1,6 +1,6 @@
 # ДЗ2 по MLOps. MNIST в Kubernetes
 
-Сервис принимает REST-запросы по Open Inference Protocol V2. Две реплики обслуживают модель MNIST-12 из ДЗ1. В обычном запросе модель получает изображение 28 × 28 и возвращает 10 оценок классов. В запросе с `parameters.feature_id` сервис дополнительно читает коэффициент яркости из PostgreSQL и умножает на него пиксели перед инференсом.
+Сервис принимает REST-запросы по Open Inference Protocol V2. Две реплики обслуживают модель MNIST-12 из ДЗ1. В обычном запросе модель получает изображение 28 × 28 и возвращает 10 оценок классов. В запросе с `parameters.feature_id` сервис читает коэффициент яркости из PostgreSQL и умножает на него пиксели перед инференсом. [ДЗ1](https://github.com/alexey077/mlops_hw1) · [Модель MNIST-12](https://huggingface.co/onnxmodelzoo/mnist-12).
 
 ## Сдача
 
@@ -82,6 +82,8 @@ kubectl -n mlops-hw2 exec deployment/inference-db -- sh -ec \
 ```
 
 ## Автоматическая приёмка
+
+В Kubernetes 1.34 прошли проверки всех восьми критериев. Права администратора для тестового kubeconfig подтверждены. Deployment восстановился после удаления Pod, метаданные изменились при обновлении и откате, HPA довёл число готовых реплик до трёх и вернул к двум. С временными учётными данными PostgreSQL подтверждена последовательность предсказаний **7 → 5 → 7**. [Успешный запуск](https://github.com/alexey077/mlops_hw2/actions/runs/50882260862) · [Журнал проверок](https://github.com/alexey077/mlops_hw2/actions/runs/50882260862/artifacts/17473802104).
 
 GitHub Actions создаёт временный кластер kind, проверяет права администратора, устанавливает Metrics Server и запускает приёмку в новом namespace. Проверка охватывает DNS из отдельного Pod, port-forward, метаданные, оба экземпляра модели на томе, переименование, восстановление Pod, rollout, rollback, масштабирование и признаки через PostgreSQL. [Сценарий проверки](tests/check_cluster.py) · [Запуски GitHub Actions](https://github.com/alexey077/mlops_hw2/actions/workflows/check-kubernetes.yml).
 
