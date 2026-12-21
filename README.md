@@ -47,7 +47,7 @@ curl -fsS http://127.0.0.1:8000/v2/models/mnist/infer \
 
 ## Модель и готовность реплик
 
-`inference-config` передаёт `MODEL_NAME` и `MODEL_PATH` как переменные окружения. После изменения ConfigMap перезапуск Deployment подхватывает новое имя. Например, если задать `MODEL_NAME=mnist-renamed`, метаданные станут доступны по `/v2/models/mnist-renamed`.
+`inference-config` передаёт `MODEL_NAME` и `MODEL_PATH` как переменные окружения. После изменения ConfigMap перезапуск Deployment подхватывает новое имя. Например, если задать `MODEL_NAME=mnist-renamed`, метаданные станут доступны по `/v2/models/mnist-renamed`. После проверки верни исходное имя такими же командами со значением `mnist`. При необходимости снова запусти `port-forward` после перезапуска Pod.
 
 ```bash
 kubectl -n mlops-hw2 patch configmap inference-config --type merge \
@@ -70,24 +70,46 @@ Job `model-download` берёт зафиксированные веса из о�
 
 Тестовый PostgreSQL хранит данные в `emptyDir`. Манифест `inference-db` задаёт демонстрационные данные для ручного запуска. Приёмочный сценарий создаёт случайные имя пользователя и пароль в своём namespace и передаёт их приложению и базе из Secret. [Secret](k8s/secret.yaml) · [Манифест базы и начальные данные](k8s/feature-db.yaml).
 
-Для ручной проверки признака используй исходное имя модели `mnist` и проброшенный порт. Выполни запрос до и после команды SQL, затем восстанови значение признака.
+Для ручной проверки признака используй исходное имя модели `mnist` и запущенный `port-forward`. Команды ниже выведут цифры `7`, `5` и снова `7`.
 
 ```bash
-curl -fsS http://127.0.0.1:8000/v2/models/mnist/infer \
-  -H 'Content-Type: application/json' --data-binary @examples/inference-features.json
+classify() {
+  curl -fsS http://127.0.0.1:8000/v2/models/mnist/infer \
+    -H 'Content-Type: application/json' --data-binary @examples/inference-features.json |
+    python3 -c 'import json, sys; scores = json.load(sys.stdin)["outputs"][0]["data"]; print(max(range(len(scores)), key=scores.__getitem__))'
+}
 
-kubectl -n mlops-hw2 exec deployment/inference-db -- sh -ec \
-  'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' \
-  psql "UPDATE inference_features SET pixel_gain = 0.0 WHERE feature_id = 'example';"
+set_pixel_gain() {
+  kubectl -n mlops-hw2 exec deployment/inference-db -- sh -ec \
+    'PGPASSWORD="$POSTGRES_PASSWORD" psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' \
+    psql "$1"
+}
+
+classify
+set_pixel_gain "UPDATE inference_features SET pixel_gain = 0.0 WHERE feature_id = 'example';"
+classify
+set_pixel_gain "UPDATE inference_features SET pixel_gain = 1.0 WHERE feature_id = 'example';"
+classify
 ```
 
 ## Автоматическая приёмка
 
-В Kubernetes 1.34 прошли проверки всех восьми критериев. Права администратора для тестового kubeconfig подтверждены. Deployment восстановился после удаления Pod, метаданные изменились при обновлении и откате, HPA довёл число готовых реплик до трёх и вернул к двум. С временными учётными данными PostgreSQL подтверждена последовательность предсказаний **7 → 5 → 7**. [Успешный запуск](https://github.com/alexey077/mlops_hw2/actions/runs/50882260862) · [Журнал проверок](https://github.com/alexey077/mlops_hw2/actions/runs/50882260862/artifacts/17473802104).
+Приёмка выполняется в Kubernetes 1.34 на трёхузловом кластере kind. CI проверяет права администратора и устанавливает Metrics Server. В первом чистом namespace сценарий применяет каталог `k8s/` одной командой. Во втором меняет `MODEL_PATH`, создаёт временные учётные данные и запускает Job после проверки состояния реплик на пустом томе.
 
-GitHub Actions создаёт временный кластер kind, проверяет права администратора, устанавливает Metrics Server и запускает приёмку в новом namespace. Проверка охватывает DNS из отдельного Pod, port-forward, метаданные, оба экземпляра модели на томе, переименование, восстановление Pod, rollout, rollback, масштабирование и признаки через PostgreSQL. [Сценарий проверки](tests/check_cluster.py) · [Запуски GitHub Actions](https://github.com/alexey077/mlops_hw2/actions/workflows/check-kubernetes.yml).
+| Баллы по условию | Что проверено |
+| --- | --- |
+| 2 · Deployment | Две `Ready` реплики, закреплённый образ, CPU и RAM requests и limits. |
+| 2 · Service | DNS и inference из Pod на другом узле, метаданные и inference через `port-forward`. |
+| 2 · ConfigMap | Оба параметра поступают из ConfigMap. После смены имени новый маршрут работает, предыдущий возвращает 404. Модель загружается и по альтернативному пути. |
+| 2 · PVC и Job | Оба Pod на одном узле читают один файл из фактически смонтированного `readOnly` PVC. Сверены SHA‑256, inode и время изменения. При замене Pod файл и исполнение Job сохраняются. |
+| 2 · Пробы | Два init-контейнера ждут на пустом PVC, готовых реплик нет. После загрузки модель отвечает на readiness и liveness. После удаления Pod Deployment возвращается к двум готовым репликам. |
+| +1 · Обновление и откат | Обе реплики показывают версии сервера `1.0.0 → 2.0.0 → 1.0.0` и модели `1 → 2 → 1`. |
+| +1 · HPA | Подтверждены события `SuccessfulRescale` и состояния HPA и Deployment при переходе `2 → 3 → 2`. |
+| +1 · PostgreSQL и Secret | С временным пользователем и паролем одна и та же картинка даёт `7 → 5 → 7` после смены и восстановления признака. |
 
-Этот же тест можно запустить на выбранном Kubernetes-контексте. Он создаёт временный namespace и удаляет его после завершения.
+[Успешный прогон](https://github.com/alexey077/mlops_hw2/actions/runs/50887623737) · [Журнал проверок](https://github.com/alexey077/mlops_hw2/actions/runs/50887623737/artifacts/17475432682) · [Сценарий приёмки](tests/check_cluster.py).
+
+Этот же тест можно запустить на выбранном Kubernetes-контексте. Он создаёт два временных namespace и удаляет их после завершения.
 
 ```bash
 python3 -m venv .venv
