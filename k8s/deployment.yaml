@@ -7,6 +7,7 @@ metadata:
     app.kubernetes.io/part-of: mlops-hw2
 spec:
   replicas: 2
+  minReadySeconds: 3
   revisionHistoryLimit: 5
   progressDeadlineSeconds: 300
   strategy:
@@ -26,6 +27,7 @@ spec:
         mlops-hw2-model: shared
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
       nodeSelector:
         kubernetes.io/arch: amd64
       affinity:
@@ -126,6 +128,10 @@ spec:
             limits:
               cpu: "1"
               memory: 384Mi
+          lifecycle:
+            preStop:
+              exec:
+                command: ["python", "-c", "import time; time.sleep(5)"]
           startupProbe:
             httpGet:
               path: /v2/health/ready

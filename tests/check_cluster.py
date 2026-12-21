@@ -16,11 +16,21 @@ MANIFESTS = ROOT / "k8s"
 SELECTOR = "app.kubernetes.io/name=inference,app.kubernetes.io/part-of=mlops-hw2"
 MODEL_SHA256 = "5c688690f8bacf667d4c2074af5ad0646ca328d7ab03eccf944a65b320171bdd"
 HTTP_CLIENT = """
-import json, sys, urllib.request
+import sys, time, urllib.error, urllib.request
 payload = sys.argv[2].encode() if sys.argv[2] else None
 request = urllib.request.Request(sys.argv[1], data=payload, headers={"Content-Type": "application/json"})
-with urllib.request.urlopen(request, timeout=10) as response:
-    print(response.read().decode())
+for attempt in range(5):
+    try:
+        with urllib.request.urlopen(request, timeout=3) as response:
+            print(response.read().decode())
+        break
+    except urllib.error.HTTPError as error:
+        if error.code not in (404, 503) or attempt == 4:
+            raise
+    except (urllib.error.URLError, TimeoutError):
+        if attempt == 4:
+            raise
+    time.sleep(1)
 """
 LOAD_CLIENT = """
 from concurrent.futures import ThreadPoolExecutor
@@ -88,6 +98,19 @@ def replica_count(ns, expected):
 
 def rollout(ns, name="inference"):
     kubectl("rollout", "status", f"deployment/{name}", "--timeout=240s", ns=ns, timeout=250)
+    if name == "inference":
+        wait_for("ClusterIP endpoints match the current Ready pods", lambda: service_endpoints_ready(ns), timeout=30)
+
+
+def service_endpoints_ready(ns):
+    expected = {pod["metadata"]["name"] for pod in ready_pods(ns)}
+    slices = resource(ns, "endpointslices", "-l", "kubernetes.io/service-name=inference")
+    active = {
+        endpoint["targetRef"]["name"]
+        for item in slices["items"] for endpoint in item["endpoints"]
+        if endpoint["conditions"].get("ready", False) and not endpoint["conditions"].get("terminating", False)
+    }
+    return bool(expected) and active == expected
 
 
 def http_request(base, path, payload=None):
@@ -210,7 +233,12 @@ def test_hpa(ns, client_image, base, model, request, settings):
     assert metric["resource"]["name"] == "cpu"
     assert metric["resource"]["target"]["averageUtilization"] == settings["cpu_target_percent"]
     wait_for("HPA at two replicas before load", lambda: replica_count(ns, settings["min_replicas"]))
-    wait_for("CPU metrics available to the HPA", lambda: resource(ns, "hpa", "inference").get("status", {}).get("currentMetrics"))
+    def cpu_available():
+        metrics = resource(ns, "hpa", "inference").get("status", {}).get("currentMetrics") or []
+        return any(metric.get("resource", {}).get("current", {}).get("averageUtilization") is not None
+                   for metric in metrics)
+
+    wait_for("CPU metrics available to the HPA", cpu_available)
     start_client(ns, "inference-load", client_image,
                  ["python", "-c", LOAD_CLIENT, f"{base}/v2/models/{model}/infer", json.dumps(request)])
     try:
@@ -340,7 +368,7 @@ def main():
     except (AssertionError, subprocess.SubprocessError) as error:
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:
             print(error.stderr, flush=True)
-        print(kubectl("get", "deployments,pods,pvc,job,hpa", "-o", "wide", ns=ns), flush=True)
+        print(kubectl("get", "deployments,pods,pvc,job,hpa,endpointslices", "-o", "wide", ns=ns), flush=True)
         print(kubectl("get", "events", "--sort-by=.lastTimestamp", ns=ns), flush=True)
         raise
     finally:
