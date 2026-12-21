@@ -1,0 +1,54 @@
+name: Build and publish inference images
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - requirements-hw2.txt
+      - service.py
+      - .github/workflows/build-images.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and publish ${{ matrix.server_version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - server_version: "1.0.0"
+            model_version: "1"
+          - server_version: "2.0.0"
+            model_version: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Publish image and record its digest
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER_VERSION: ${{ matrix.server_version }}
+          MODEL_VERSION: ${{ matrix.model_version }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform linux/amd64 --sbom=true --provenance=mode=min --push \
+            --build-arg SERVER_VERSION="$SERVER_VERSION" --build-arg MODEL_VERSION="$MODEL_VERSION" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image:$SERVER_VERSION" \
+            --tag "$image:$SERVER_VERSION-sha-${GITHUB_SHA:0:12}" \
+            --metadata-file "$RUNNER_TEMP/image.json" .
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image.json")
+          printf 'Published image: %s@%s\n' "$image" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"

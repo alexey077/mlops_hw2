@@ -1,0 +1,2 @@
+psycopg==3.3.2 --hash=sha256:3e94bc5f4690247d734599af56e51bae8e0db8e4311ea413f801fef82b14a99b
+psycopg-binary==3.3.2 --hash=sha256:d45acedcaa58619355f18e0f42af542fcad3fd84ace4b8355d3a5dea23318578
