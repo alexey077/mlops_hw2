@@ -24,6 +24,7 @@ jobs:
       packages: write
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - server_version: "1.0.0"
