@@ -1,0 +1,94 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: model-download
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 240
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: model-download
+        app.kubernetes.io/part-of: mlops-hw2
+        mlops-hw2-model: shared
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  mlops-hw2-model: shared
+              topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: download
+          image: ghcr.io/alexey077/mlops_hw1@sha256:1368aa17ceceffbfee88d0fc55b45f53bca31e1c3c07de3123be41ddeecad48b
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: MODEL_PATH
+              valueFrom:
+                configMapKeyRef:
+                  name: inference-config
+                  key: MODEL_PATH
+          command: ["python", "-c"]
+          args:
+            - |
+              import hashlib
+              import os
+              from pathlib import Path
+              from tempfile import NamedTemporaryFile
+
+              expected = "5c688690f8bacf667d4c2074af5ad0646ca328d7ab03eccf944a65b320171bdd"
+              source = Path("/app/models/mnist-12.onnx")
+              target = Path(os.environ["MODEL_PATH"]).resolve()
+              if not target.is_relative_to(Path("/models")) or target == Path("/models"):
+                  raise SystemExit("MODEL_PATH must be a file below /models")
+
+              if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == expected:
+                  print(f"Verified existing model on PVC: {target}, sha256={expected}", flush=True)
+                  raise SystemExit(0)
+
+              weights = source.read_bytes()
+              if hashlib.sha256(weights).hexdigest() != expected:
+                  raise SystemExit("Source model checksum mismatch")
+              target.parent.mkdir(parents=True, exist_ok=True)
+              with NamedTemporaryFile(dir=target.parent, delete=False) as temporary:
+                  staging = Path(temporary.name)
+                  try:
+                      temporary.write(weights)
+                      temporary.flush()
+                      os.fsync(temporary.fileno())
+                      os.chmod(staging, 0o444)
+                      os.replace(staging, target)
+                  finally:
+                      staging.unlink(missing_ok=True)
+              print(f"Published model to PVC: {target}, bytes={len(weights)}, sha256={expected}", flush=True)
+          volumeMounts:
+            - name: model
+              mountPath: /models
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: model
+          persistentVolumeClaim:
+            claimName: inference-data

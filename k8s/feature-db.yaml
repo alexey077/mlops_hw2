@@ -1,0 +1,99 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: inference-db-init
+data:
+  01-features.sql: |
+    CREATE TABLE inference_features (
+        feature_id text PRIMARY KEY,
+        pixel_gain double precision NOT NULL CHECK (pixel_gain BETWEEN 0 AND 1)
+    );
+    INSERT INTO inference_features (feature_id, pixel_gain) VALUES ('example', 1.0);
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inference-db
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: inference-db
+    app.kubernetes.io/part-of: mlops-hw2
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inference-db
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: inference-db
+      app.kubernetes.io/part-of: mlops-hw2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: inference-db
+        app.kubernetes.io/part-of: mlops-hw2
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 70
+        runAsGroup: 70
+        runAsNonRoot: true
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: postgres
+              containerPort: 5432
+          envFrom:
+            - secretRef:
+                name: inference-db
+          env:
+            - name: POSTGRES_HOST_AUTH_METHOD
+              value: scram-sha-256
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+            periodSeconds: 3
+            timeoutSeconds: 3
+            failureThreshold: 4
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: init
+          configMap:
+            name: inference-db-init

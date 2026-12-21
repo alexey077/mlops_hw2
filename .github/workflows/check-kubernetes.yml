@@ -1,0 +1,91 @@
+name: Verify the Kubernetes deployment
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'k8s/**'
+      - 'examples/**'
+      - 'tests/**'
+      - check.yaml
+      - .github/workflows/check-kubernetes.yml
+  pull_request:
+    paths:
+      - 'k8s/**'
+      - 'examples/**'
+      - 'tests/**'
+      - check.yaml
+      - .github/workflows/check-kubernetes.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    name: Run the 13-point acceptance suite on kind
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Kubernetes tooling
+        run: |
+          set -euo pipefail
+          tool_dir="$RUNNER_TEMP/mlops-hw2-tools"
+          mkdir -p "$tool_dir"
+          curl -fsSLo "$tool_dir/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64
+          echo "517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  $tool_dir/kind" | sha256sum --check
+          curl -fsSLo "$tool_dir/kubectl" https://dl.k8s.io/release/v1.34.0/bin/linux/amd64/kubectl
+          kubectl_sha=$(curl -fsSL https://dl.k8s.io/release/v1.34.0/bin/linux/amd64/kubectl.sha256)
+          printf '%s  %s\n' "$kubectl_sha" "$tool_dir/kubectl" | sha256sum --check
+          chmod +x "$tool_dir/kind" "$tool_dir/kubectl"
+          printf '%s\n' "$tool_dir" >> "$GITHUB_PATH"
+          printf 'KUBECONFIG=%s\n' "$RUNNER_TEMP/mlops-hw2.kubeconfig" >> "$GITHUB_ENV"
+
+      - name: Create an isolated cluster and verify administrative access
+        run: |
+          set -euo pipefail
+          kind create cluster --name mlops-hw2 \
+            --image kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a \
+            --wait 180s
+          kubectl auth can-i '*' '*' --all-namespaces
+          kubectl get nodes
+          kubectl get storageclass
+
+      - name: Install CPU metrics for the disposable kind cluster
+        run: |
+          set -euo pipefail
+          metrics_manifest="$RUNNER_TEMP/metrics-server.yaml"
+          curl -fsSLo "$metrics_manifest" https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.8.1/components.yaml
+          echo "4a672c4891902573a3ff753cece5de1bf1f55dd053403dfec39df9d1636b7ff1  $metrics_manifest" | sha256sum --check
+          kubectl apply -f "$metrics_manifest"
+          kubectl -n kube-system patch deployment metrics-server --type=json \
+            -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+          kubectl -n kube-system rollout status deployment/metrics-server --timeout=150s
+          kubectl wait --for=condition=Available apiservice/v1beta1.metrics.k8s.io --timeout=120s
+
+      - name: Run the acceptance suite
+        run: |
+          set -euo pipefail
+          mkdir -p test-results
+          python3 -m venv "$RUNNER_TEMP/mlops-hw2-check"
+          verify_python="$RUNNER_TEMP/mlops-hw2-check/bin/python"
+          "$verify_python" -m pip install --only-binary=:all: PyYAML==6.0.3
+          "$verify_python" tests/check_cluster.py | tee test-results/acceptance.log
+
+      - name: Collect cluster diagnostics on failure
+        if: failure()
+        run: |
+          mkdir -p test-results
+          kind export logs test-results/kind --name mlops-hw2 || true
+
+      - name: Save acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kubernetes-acceptance
+          path: test-results/
+          if-no-files-found: ignore
