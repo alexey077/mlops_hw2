@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   acceptance:
-    name: Run the 13-point acceptance suite on kind
+    name: Run the 13-point acceptance suite on a three-node kind cluster
     runs-on: ubuntu-24.04
     timeout-minutes: 16
     steps:
@@ -45,10 +45,20 @@ jobs:
           printf '%s\n' "$tool_dir" >> "$GITHUB_PATH"
           printf 'KUBECONFIG=%s\n' "$RUNNER_TEMP/mlops-hw2.kubeconfig" >> "$GITHUB_ENV"
 
-      - name: Create an isolated cluster and verify administrative access
+      - name: Create an isolated cluster with two workers and verify administrative access
         run: |
           set -euo pipefail
+          kind_config="$RUNNER_TEMP/mlops-hw2-kind.yaml"
+          cat > "$kind_config" <<'YAML'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+            - role: control-plane
+            - role: worker
+            - role: worker
+          YAML
           kind create cluster --name mlops-hw2 \
+            --config "$kind_config" \
             --image kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a \
             --wait 180s
           kubectl auth can-i '*' '*' --all-namespaces
@@ -74,7 +84,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/mlops-hw2-check"
           verify_python="$RUNNER_TEMP/mlops-hw2-check/bin/python"
           "$verify_python" -m pip install --only-binary=:all: PyYAML==6.0.3
-          "$verify_python" tests/check_cluster.py | tee test-results/acceptance.log
+          "$verify_python" tests/check_cluster.py 2>&1 | tee test-results/acceptance.log
 
       - name: Collect cluster diagnostics on failure
         if: failure()

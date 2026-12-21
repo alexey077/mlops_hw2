@@ -1,11 +1,13 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import json
+from math import isfinite
 from pathlib import Path
 import re
 import secrets
 import subprocess
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import yaml
@@ -15,6 +17,22 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFESTS = ROOT / "k8s"
 SELECTOR = "app.kubernetes.io/name=inference,app.kubernetes.io/part-of=mlops-hw2"
 MODEL_SHA256 = "5c688690f8bacf667d4c2074af5ad0646ca328d7ab03eccf944a65b320171bdd"
+MODEL_FILE_EVIDENCE = """
+import hashlib, json, os
+from pathlib import Path
+
+path = Path(os.environ["MODEL_PATH"])
+mount, = [line.split() for line in Path("/proc/self/mountinfo").read_text().splitlines()
+          if line.split()[4] == "/models"]
+stat = path.stat()
+print(json.dumps({
+    "path": str(path),
+    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    "inode": stat.st_ino,
+    "modified_ns": stat.st_mtime_ns,
+    "read_only": "ro" in mount[5].split(","),
+}))
+"""
 HTTP_CLIENT = """
 import sys, time, urllib.error, urllib.request
 payload = sys.argv[2].encode() if sys.argv[2] else None
@@ -40,13 +58,18 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 deadline = monotonic() + 240
-request = Request(sys.argv[1], data=sys.argv[2].encode(), headers={"Content-Type": "application/json"})
+payload = sys.argv[2].encode()
 
 def worker(_):
+    request = Request(sys.argv[1], data=payload, headers={"Content-Type": "application/json"})
+    confirmed = False
     while monotonic() < deadline:
         try:
             with urlopen(request, timeout=5) as response:
                 response.read()
+                if not confirmed:
+                    print(f"Load client received HTTP {response.status}", flush=True)
+                    confirmed = True
         except (OSError, URLError):
             sleep(0.05)
 
@@ -126,7 +149,7 @@ def pod_request(ns, pod, base, path, payload=None):
     return json.loads(result)
 
 
-def start_client(ns, name, image, command):
+def start_client(ns, name, image, command, node=None):
     pod = {
         "apiVersion": "v1",
         "kind": "Pod",
@@ -142,8 +165,26 @@ def start_client(ns, name, image, command):
             }],
         },
     }
+    if node is not None:
+        pod["spec"]["nodeSelector"] = {"kubernetes.io/hostname": node}
     kubectl("create", "-f", "-", ns=ns, stdin=json.dumps(pod))
     kubectl("wait", f"pod/{name}", "--for=condition=Ready", "--timeout=120s", ns=ns, timeout=130)
+
+
+def other_worker(server_node):
+    for node in resource(None, "nodes")["items"]:
+        name = node["metadata"]["name"]
+        if name == server_node or node["spec"].get("unschedulable", False):
+            continue
+        if node["metadata"]["labels"].get("kubernetes.io/arch") != "amd64":
+            continue
+        if not any(condition["type"] == "Ready" and condition["status"] == "True"
+                   for condition in node["status"]["conditions"]):
+            continue
+        if any(taint["effect"] in {"NoSchedule", "NoExecute"} for taint in node["spec"].get("taints", [])):
+            continue
+        return node["metadata"]["labels"]["kubernetes.io/hostname"]
+    return None
 
 
 @contextmanager
@@ -180,6 +221,7 @@ def infer_result(response, model_name):
     output, = response["outputs"]
     assert output["datatype"] == "FP32" and output["shape"] == [1, 10]
     assert len(output["data"]) == 10
+    assert all(type(score) in (int, float) and isfinite(score) for score in output["data"])
     return output["data"]
 
 
@@ -199,6 +241,29 @@ def set_model_name(ns, name):
     kubectl("patch", "configmap", "inference-config", "--type=merge", "-p", patch, ns=ns)
     kubectl("rollout", "restart", "deployment/inference", ns=ns)
     rollout(ns)
+
+
+def model_file_evidence(ns, pod, expected_path):
+    container, = pod["spec"]["containers"]
+    mount, = [item for item in container["volumeMounts"] if item["mountPath"] == "/models"]
+    volume, = [item for item in pod["spec"]["volumes"] if item["name"] == mount["name"]]
+    assert volume["persistentVolumeClaim"]["claimName"] == "inference-data"
+    assert mount["readOnly"] is True
+    name = pod["metadata"]["name"]
+    evidence = json.loads(kubectl("exec", name, "--", "python", "-c", MODEL_FILE_EVIDENCE, ns=ns))
+    assert evidence["read_only"] is True and evidence["sha256"] == MODEL_SHA256, evidence
+    assert evidence["path"] == expected_path, evidence
+    assert f" from {expected_path}" in kubectl("logs", name, "-c", "inference", ns=ns)
+    return evidence
+
+
+def job_execution(ns):
+    job = resource(ns, "job", "model-download")
+    assert job["status"]["succeeded"] == 1
+    uid = job["metadata"]["uid"]
+    job_pods = resource(ns, "pods", "-l", f"batch.kubernetes.io/controller-uid={uid}")
+    assert job_pods["items"]
+    return uid, {pod["metadata"]["uid"]: pod["spec"].get("nodeName") for pod in job_pods["items"]}
 
 
 def postgres(ns, deployment, sql):
@@ -226,55 +291,112 @@ def test_features(ns, base, model, settings, plain_request):
 
 def test_hpa(ns, client_image, base, model, request, settings):
     hpa = resource(ns, "hpa", "inference")
-    assert (hpa["spec"]["minReplicas"], hpa["spec"]["maxReplicas"]) == (
-        settings["min_replicas"], settings["max_replicas"],
-    )
+    minimum, maximum = settings["min_replicas"], settings["max_replicas"]
+    assert (hpa["spec"]["minReplicas"], hpa["spec"]["maxReplicas"]) == (minimum, maximum)
     metric, = hpa["spec"]["metrics"]
     assert metric["resource"]["name"] == "cpu"
     assert metric["resource"]["target"]["averageUtilization"] == settings["cpu_target_percent"]
-    wait_for("HPA at two replicas before load", lambda: replica_count(ns, settings["min_replicas"]))
-    def cpu_available():
-        metrics = resource(ns, "hpa", "inference").get("status", {}).get("currentMetrics") or []
-        return any(metric.get("resource", {}).get("current", {}).get("averageUtilization") is not None
-                   for metric in metrics)
 
-    wait_for("CPU metrics available to the HPA", cpu_available)
+    def scaled_state(expected, previous=None):
+        status = resource(ns, "hpa", "inference").get("status", {})
+        if status.get("currentReplicas") != expected or status.get("desiredReplicas") != expected:
+            return None
+        if previous is not None:
+            change = status.get("lastScaleTime")
+            if not change or change == previous.get("lastScaleTime"):
+                return None
+        for entry in status.get("currentMetrics") or []:
+            metric_resource = entry.get("resource", {})
+            utilization = metric_resource.get("current", {}).get("averageUtilization")
+            if metric_resource.get("name") == "cpu" and utilization is not None and replica_count(ns, expected):
+                return status, utilization
+        return None
+
+    baseline, _ = wait_for("HPA and Deployment at two replicas with CPU metrics", lambda: scaled_state(minimum))
     start_client(ns, "inference-load", client_image,
                  ["python", "-c", LOAD_CLIENT, f"{base}/v2/models/{model}/infer", json.dumps(request)])
     try:
-        wait_for("HPA scales to three ready replicas", lambda: replica_count(ns, settings["max_replicas"]), timeout=170)
-        print("PASS HPA scale-up: 2 -> 3 Ready pods", flush=True)
-        print(kubectl("get", "hpa", "inference", ns=ns), flush=True)
+        up, cpu = wait_for("HPA scale-up confirmed by HPA and Deployment",
+                           lambda: scaled_state(maximum, baseline), timeout=190)
+        assert "Load client received HTTP 200" in kubectl("logs", "inference-load", ns=ns)
+        print(f"PASS HPA scale-up: {minimum} -> {maximum} Ready pods, HPA reports {maximum}, CPU {cpu}%", flush=True)
     finally:
         kubectl("delete", "pod", "inference-load", "--ignore-not-found", "--wait=true", ns=ns, timeout=45)
-    wait_for("HPA scales back to two ready replicas", lambda: replica_count(ns, settings["min_replicas"]), timeout=180)
-    print("PASS HPA scale-down: 3 -> 2 Ready pods", flush=True)
-    print(kubectl("get", "hpa", "inference", ns=ns), flush=True)
+    _, cpu = wait_for("HPA scale-down confirmed by HPA and Deployment",
+                      lambda: scaled_state(minimum, up), timeout=200)
+    print(f"PASS HPA scale-down: {maximum} -> {minimum} Ready pods, HPA reports {minimum}, CPU {cpu}%", flush=True)
+
+    def rescale_events():
+        messages = [event["message"] for event in resource(ns, "events")["items"]
+                    if event["reason"] == "SuccessfulRescale"
+                    and event["involvedObject"].get("uid") == hpa["metadata"]["uid"]]
+        targets = {int(size) for message in messages for size in re.findall(r"New size: (\d+)", message)}
+        return messages if {minimum, maximum} <= targets else None
+
+    for message in wait_for("HPA controller events for both scale changes", rescale_events, timeout=40):
+        print(f"HPA SuccessfulRescale: {message}", flush=True)
 
 
-def check(ns, config):
+def wait_for_model_and_database(ns, feature):
+    kubectl("wait", "--for=condition=complete", "job/model-download", "--timeout=240s", ns=ns, timeout=250)
+    rollout(ns)
+    rollout(ns, feature["deployment"])
+
+
+def check_alternate_path(ns, config):
     feature = config["feature_store"]
+    username = f"hw2_{secrets.token_hex(5)}"
     credentials = {
         "apiVersion": "v1", "kind": "Secret",
         "metadata": {"name": feature["secret"]}, "type": "Opaque",
         "stringData": {
             "POSTGRES_DB": "features",
-            "POSTGRES_USER": f"hw2_{secrets.token_hex(5)}",
+            "POSTGRES_USER": username,
             "POSTGRES_PASSWORD": secrets.token_urlsafe(24),
         },
     }
     kubectl("create", "-f", "-", ns=ns, stdin=json.dumps(credentials))
-    paths = sorted(path for path in MANIFESTS.glob("*.yaml") if path.name not in {"secret.yaml", "model-download.yaml"})
+    model_config = yaml.safe_load((MANIFESTS / "configmap.yaml").read_text())
+    alternate_path = "/models/alternate/mnist-12.onnx"
+    model_config["data"]["MODEL_PATH"] = alternate_path
+    kubectl("apply", "-f", "-", ns=ns, stdin=json.dumps(model_config))
+    paths = sorted(path for path in MANIFESTS.glob("*.yaml")
+                   if path.name not in {"configmap.yaml", "secret.yaml", "model-download.yaml"})
     kubectl("apply", *[arg for path in paths for arg in ("-f", str(path))], ns=ns)
 
-    wait_for("two inference pods created before the model Job", lambda: len(pods(ns)) == 2)
-    assert not ready_pods(ns)
-    print("PASS readiness is gated while the PVC has no model", flush=True)
-    kubectl("apply", "-f", str(MANIFESTS / "model-download.yaml"), ns=ns)
-    kubectl("wait", "--for=condition=complete", "job/model-download", "--timeout=240s", ns=ns, timeout=250)
-    rollout(ns)
-    rollout(ns, feature["deployment"])
+    def waiting_pods():
+        replicas = pods(ns)
+        return len(replicas) == 2 and all(
+            any(status["name"] == "wait-for-model" and "running" in status["state"]
+                for status in pod.get("status", {}).get("initContainerStatuses", []))
+            for pod in replicas
+        )
 
+    wait_for("both init containers wait on the empty PVC", waiting_pods)
+    assert not ready_pods(ns)
+    print("PASS both init containers are running with zero Ready pods on the empty PVC", flush=True)
+    kubectl("apply", "-f", str(MANIFESTS / "model-download.yaml"), ns=ns)
+    wait_for_model_and_database(ns, feature)
+    replicas = ready_pods(ns)
+    assert len(replicas) == 2
+    for replica in replicas:
+        model_file_evidence(ns, replica, alternate_path)
+    print(f"PASS Job and both replicas use alternate MODEL_PATH={alternate_path}", flush=True)
+
+    current_user = postgres(ns, feature["deployment"], "SELECT current_user;")
+    assert username in current_user.split()
+    model = model_config["data"]["MODEL_NAME"]
+    example = json.loads((ROOT / config["request_path"]).read_text())
+    with port_forward(ns, config["port"]) as base:
+        test_features(ns, base, model, feature, example)
+    print("PASS feature inference works with a temporary PostgreSQL user and password from Secret", flush=True)
+
+
+def check(ns, config):
+    feature = config["feature_store"]
+    kubectl("apply", "-f", str(MANIFESTS), ns=ns)
+    wait_for_model_and_database(ns, feature)
+    print("PASS kubectl apply -f k8s/ deploys the submitted manifests in a clean namespace", flush=True)
     model_config = resource(ns, "configmap", "inference-config")["data"]
     model = model_config["MODEL_NAME"]
     port = config["port"]
@@ -286,37 +408,43 @@ def check(ns, config):
     image = container["image"]
     assert re.search(r"@sha256:[a-f0-9]{64}$", image)
     assert all(container["resources"][item][key] for item in ("requests", "limits") for key in ("cpu", "memory"))
-    assert all(container[name]["httpGet"]["path"].startswith("/v2/health/") for name in ("livenessProbe", "readinessProbe"))
+    assert container["livenessProbe"]["httpGet"]["path"] == "/v2/health/live"
+    assert container["readinessProbe"]["httpGet"]["path"] == "/v2/health/ready"
+    environment = {entry["name"]: entry for entry in container["env"]}
+    for key in ("MODEL_NAME", "MODEL_PATH"):
+        assert environment[key]["valueFrom"]["configMapKeyRef"] == {"name": "inference-config", "key": key}
     assert_version(ns, model, versions["server_version_before"], versions["model_version_before"], port)
     print("PASS two Ready replicas, pinned image, CPU/RAM resources and HTTP probes", flush=True)
 
-    job = resource(ns, "job", "model-download")
-    assert job["status"]["succeeded"] == 1
-    job_uid = job["metadata"]["uid"]
+    assert resource(ns, "persistentvolumeclaim", "inference-data")["status"]["phase"] == "Bound"
+    job_before = job_execution(ns)
     print(kubectl("logs", "job/model-download", ns=ns), flush=True)
-    for pod in ready_pods(ns):
+    replicas = ready_pods(ns)
+    node, = {pod["spec"]["nodeName"] for pod in replicas}
+    assert set(job_before[1].values()) == {node}
+    evidence = [model_file_evidence(ns, pod, model_config["MODEL_PATH"]) for pod in replicas]
+    assert evidence[0] == evidence[1], evidence
+    for pod in replicas:
         name = pod["metadata"]["name"]
-        assert pod["spec"]["containers"][0]["volumeMounts"][0]["readOnly"] is True
-        contents = kubectl("exec", name, "--", "python", "-c",
-                           "import hashlib, os; from pathlib import Path; print(hashlib.sha256(Path(os.environ['MODEL_PATH']).read_bytes()).hexdigest())",
-                           ns=ns)
-        assert contents == MODEL_SHA256
         result = infer_result(pod_request(ns, name, f"http://127.0.0.1:{port}",
                                          f"/v2/models/{model}/infer", example), model)
         assert max(range(10), key=result.__getitem__) == 7
-    print("PASS both replicas read the verified model from inference-data in read-only mode", flush=True)
+    print(f"PASS both replicas share one read-only model file on {node}, inode={evidence[0]['inode']}", flush=True)
 
     pod_based_url = f"http://inference.{ns}.svc:{port}"
-    start_client(ns, "inference-check-client", image, ["python", "-c", "import time; time.sleep(1500)"])
+    start_client(ns, "inference-check-client", image, ["python", "-c", "import time; time.sleep(1500)"],
+                 node=other_worker(node))
     discovery = pod_request(ns, "inference-check-client", pod_based_url, f"/v2/models/{model}")
     assert discovery["inputs"][0]["shape"] == [1, 1, 28, 28]
     assert infer_result(pod_request(ns, "inference-check-client", pod_based_url,
                                    f"/v2/models/{model}/infer", example), model)
-    print("PASS ClusterIP resolves and serves inference from a separate Pod", flush=True)
+    client_node = resource(ns, "pod", "inference-check-client")["spec"]["nodeName"]
+    print(f"PASS ClusterIP DNS and inference from client Pod on {client_node} to inference on {node}", flush=True)
 
     with port_forward(ns, port) as base:
         assert http_request(base, f"/v2/models/{model}") == discovery
         assert http_request(base, "/v2/health/ready") == {"live": True}
+        assert http_request(base, "/v2/health/live") == {"live": True}
         assert infer_result(http_request(base, f"/v2/models/{model}/infer", example), model)
         print("PASS metadata and inference via kubectl port-forward", flush=True)
         test_features(ns, base, model, feature, example)
@@ -327,6 +455,14 @@ def check(ns, config):
     assert changed["name"] == changed_name
     assert infer_result(pod_request(ns, "inference-check-client", pod_based_url,
                                    f"/v2/models/{changed_name}/infer", example), changed_name)
+    with port_forward(ns, port) as base:
+        try:
+            http_request(base, f"/v2/models/{model}")
+        except HTTPError as error:
+            with error:
+                assert error.code == 404 and isinstance(json.load(error)["error"], str)
+        else:
+            raise AssertionError("The old model name still resolves after ConfigMap rollout")
     set_model_name(ns, model)
     assert_version(ns, model, versions["server_version_before"], versions["model_version_before"], port)
     print(f"PASS ConfigMap rename: {model} -> {changed_name} -> {model}", flush=True)
@@ -338,11 +474,12 @@ def check(ns, config):
     names_after = {pod["metadata"]["name"] for pod in ready_pods(ns)}
     replacement, = names_after - {remaining}
     assert removed not in names_after
-    assert resource(ns, "job", "model-download")["metadata"]["uid"] == job_uid
-    assert resource(ns, "job", "model-download")["status"]["succeeded"] == 1
+    assert job_execution(ns) == job_before
+    replacement_pod = resource(ns, "pod", replacement)
+    assert model_file_evidence(ns, replacement_pod, model_config["MODEL_PATH"]) == evidence[0]
     assert infer_result(pod_request(ns, replacement, f"http://127.0.0.1:{port}",
                                    f"/v2/models/{model}/infer", example), model)
-    print("PASS Pod replacement reaches Ready and reuses the PVC without rerunning the Job", flush=True)
+    print("PASS replacement Pod is Ready with the same model inode, hash and timestamp, Job execution unchanged", flush=True)
 
     kubectl("set", "image", "deployment/inference", f"inference={versions['image']}", ns=ns)
     rollout(ns)
@@ -355,24 +492,33 @@ def check(ns, config):
     test_hpa(ns, image, pod_based_url, model, example, config["hpa"])
 
 
+@contextmanager
+def check_namespace(label):
+    ns = f"hw2-{label}-{secrets.token_hex(4)}"
+    kubectl("create", "namespace", ns)
+    try:
+        yield ns
+    except Exception as error:
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            print(error.stderr, flush=True)
+        with suppress(subprocess.SubprocessError):
+            print(kubectl("get", "deployments,pods,pvc,job,hpa,endpointslices", "-o", "wide", ns=ns), flush=True)
+            print(kubectl("get", "events", "--sort-by=.lastTimestamp", ns=ns), flush=True)
+        raise
+    finally:
+        kubectl("delete", "namespace", ns, "--wait=false", timeout=30)
+
+
 def main():
     config = yaml.safe_load((ROOT / "check.yaml").read_text())
     assert config["transport"] == "http"
     assert kubectl("auth", "can-i", "*", "*", "--all-namespaces") == "yes"
     print("PASS current kubeconfig has cluster-wide administrative permissions", flush=True)
-    ns = f"hw2-check-{secrets.token_hex(4)}"
-    kubectl("create", "namespace", ns)
-    try:
+    with check_namespace("submission") as ns:
         check(ns, config)
-        print("PASS all HW2 acceptance checks", flush=True)
-    except (AssertionError, subprocess.SubprocessError) as error:
-        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
-            print(error.stderr, flush=True)
-        print(kubectl("get", "deployments,pods,pvc,job,hpa,endpointslices", "-o", "wide", ns=ns), flush=True)
-        print(kubectl("get", "events", "--sort-by=.lastTimestamp", ns=ns), flush=True)
-        raise
-    finally:
-        kubectl("delete", "namespace", ns, "--wait=false", timeout=30)
+    with check_namespace("config") as ns:
+        check_alternate_path(ns, config)
+    print("PASS all HW2 acceptance checks", flush=True)
 
 
 if __name__ == "__main__":
