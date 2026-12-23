@@ -86,7 +86,7 @@ spec:
               drop: ["ALL"]
       containers:
         - name: inference
-          image: ghcr.io/alexey077/mlops_hw2@sha256:daaad061b9ee7a75762a6a8f1becffd5044216e3e9880291b18cf0e4135deaf8
+          image: ghcr.io/alexey077/mlops_hw2@sha256:fad9234d9f78c3826ce826b1b669b12f2411110cba635a0c908f8a701670f6cb
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

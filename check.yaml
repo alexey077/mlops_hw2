@@ -1,23 +1,22 @@
 transport: http
 port: 8000
-request_path: examples/inference.json
-rollout:
-  image: ghcr.io/alexey077/mlops_hw2@sha256:fc43b563977d7d7073765ab64c8cc75209ea8c8963ca4324a6a21e7dee018c10
-  server_version_before: "1.0.0"
-  server_version_after: "2.0.0"
-  model_version_before: "1"
-  model_version_after: "2"
-hpa:
-  min_replicas: 2
-  max_replicas: 3
-  cpu_target_percent: 60
-feature_store:
-  engine: postgresql
-  service: inference-db
+request: examples/inference.json
+container: inference
+updateImage: ghcr.io/alexey077/mlops_hw2@sha256:01663cf146bf6fd85c498d3beaf7cb3b8c46833e183ce6d0acc9fe00c860ca18
+hpa: true
+db:
+  request: examples/inference-features.json
   deployment: inference-db
-  secret: inference-db
-  request_path: examples/inference-features.json
-  update_sql: UPDATE inference_features SET pixel_gain = 0.0 WHERE feature_id = 'example';
-  reset_sql: UPDATE inference_features SET pixel_gain = 1.0 WHERE feature_id = 'example';
-  expected_digit_before: 7
-  expected_digit_after: 5
+  container: postgres
+  keys: [POSTGRES_USER, POSTGRES_PASSWORD]
+  mutate:
+    - sh
+    - -ec
+    - >-
+      PGPASSWORD="$POSTGRES_PASSWORD" psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1
+      -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"
+    - psql
+    - UPDATE inference_features SET pixel_gain = 0.0 WHERE feature_id = 'example';
+  output: predicted_digit
+  before: [7]
+  after: [5]

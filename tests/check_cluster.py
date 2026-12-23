@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFESTS = ROOT / "k8s"
 SELECTOR = "app.kubernetes.io/name=inference,app.kubernetes.io/part-of=mlops-hw2"
 MODEL_SHA256 = "5c688690f8bacf667d4c2074af5ad0646ca328d7ab03eccf944a65b320171bdd"
+INITIAL_VERSION = ("1.0.0", "1")
+UPDATED_VERSION = ("2.0.0", "2")
 MODEL_FILE_EVIDENCE = """
 import hashlib, json, os
 from pathlib import Path
@@ -218,14 +220,15 @@ def port_forward(ns, port):
 
 def infer_result(response, model_name):
     assert response["model_name"] == model_name, response
-    output, = response["outputs"]
+    output, = [item for item in response["outputs"] if item["name"] == "Plus214_Output_0"]
     assert output["datatype"] == "FP32" and output["shape"] == [1, 10]
     assert len(output["data"]) == 10
     assert all(type(score) in (int, float) and isfinite(score) for score in output["data"])
     return output["data"]
 
 
-def assert_version(ns, model, server_version, model_version, port):
+def assert_version(ns, model, version, port):
+    server_version, model_version = version
     replica_pods = ready_pods(ns)
     assert len(replica_pods) == 2
     for pod in replica_pods:
@@ -272,30 +275,40 @@ def postgres(ns, deployment, sql):
 
 
 def test_features(ns, base, model, settings, plain_request):
-    request = json.loads((ROOT / settings["request_path"]).read_text())
+    request = json.loads((ROOT / settings["request"]).read_text())
     path = f"/v2/models/{model}/infer"
     normal = infer_result(http_request(base, path, plain_request), model)
-    first = infer_result(http_request(base, path, request), model)
-    assert first == normal and max(range(10), key=first.__getitem__) == settings["expected_digit_before"]
-    assert postgres(ns, settings["deployment"], settings["update_sql"]) == "UPDATE 1"
+
+    def feature_result(expected):
+        response = http_request(base, path, request)
+        scores = infer_result(response, model)
+        digit, = [output for output in response["outputs"] if output["name"] == settings["output"]]
+        assert digit["datatype"] == "INT64" and digit["shape"] == [1]
+        assert digit["data"] == expected == [max(range(10), key=scores.__getitem__)]
+        return scores
+
+    assert feature_result(settings["before"]) == normal
+    assert kubectl("exec", f"deployment/{settings['deployment']}", "-c", settings["container"],
+                   "--", *settings["mutate"], ns=ns) == "UPDATE 1"
     try:
-        changed = infer_result(http_request(base, path, request), model)
-        assert changed != first and max(range(10), key=changed.__getitem__) == settings["expected_digit_after"]
+        assert feature_result(settings["after"]) != normal
         assert infer_result(http_request(base, path, plain_request), model) == normal
     finally:
-        assert postgres(ns, settings["deployment"], settings["reset_sql"]) == "UPDATE 1"
-    restored = infer_result(http_request(base, path, request), model)
-    assert restored == first
-    print(f"PASS Secret and PostgreSQL: {settings['expected_digit_before']} -> {settings['expected_digit_after']} -> {settings['expected_digit_before']}", flush=True)
+        reset = "UPDATE inference_features SET pixel_gain = 1.0 WHERE feature_id = 'example';"
+        assert postgres(ns, settings["deployment"], reset) == "UPDATE 1"
+    assert feature_result(settings["before"]) == normal
+    before, = settings["before"]
+    after, = settings["after"]
+    print(f"PASS Secret and PostgreSQL: {before} -> {after} -> {before}", flush=True)
 
 
-def test_hpa(ns, client_image, base, model, request, settings):
+def test_hpa(ns, client_image, base, model, request):
     hpa = resource(ns, "hpa", "inference")
-    minimum, maximum = settings["min_replicas"], settings["max_replicas"]
+    minimum, maximum = 2, 3
     assert (hpa["spec"]["minReplicas"], hpa["spec"]["maxReplicas"]) == (minimum, maximum)
     metric, = hpa["spec"]["metrics"]
     assert metric["resource"]["name"] == "cpu"
-    assert metric["resource"]["target"]["averageUtilization"] == settings["cpu_target_percent"]
+    assert metric["resource"]["target"]["averageUtilization"] == 60
 
     def scaled_state(expected, previous=None):
         status = resource(ns, "hpa", "inference").get("status", {})
@@ -344,11 +357,11 @@ def wait_for_model_and_database(ns, feature):
 
 
 def check_alternate_path(ns, config):
-    feature = config["feature_store"]
+    feature = config["db"]
     username = f"hw2_{secrets.token_hex(5)}"
     credentials = {
         "apiVersion": "v1", "kind": "Secret",
-        "metadata": {"name": feature["secret"]}, "type": "Opaque",
+        "metadata": {"name": "inference-db"}, "type": "Opaque",
         "stringData": {
             "POSTGRES_DB": "features",
             "POSTGRES_USER": username,
@@ -386,25 +399,25 @@ def check_alternate_path(ns, config):
     current_user = postgres(ns, feature["deployment"], "SELECT current_user;")
     assert username in current_user.split()
     model = model_config["data"]["MODEL_NAME"]
-    example = json.loads((ROOT / config["request_path"]).read_text())
+    example = json.loads((ROOT / config["request"]).read_text())
     with port_forward(ns, config["port"]) as base:
         test_features(ns, base, model, feature, example)
     print("PASS feature inference works with a temporary PostgreSQL user and password from Secret", flush=True)
 
 
 def check(ns, config):
-    feature = config["feature_store"]
+    feature = config["db"]
     kubectl("apply", "-f", str(MANIFESTS), ns=ns)
     wait_for_model_and_database(ns, feature)
     print("PASS kubectl apply -f k8s/ deploys the submitted manifests in a clean namespace", flush=True)
     model_config = resource(ns, "configmap", "inference-config")["data"]
     model = model_config["MODEL_NAME"]
     port = config["port"]
-    versions = config["rollout"]
-    example = json.loads((ROOT / config["request_path"]).read_text())
+    example = json.loads((ROOT / config["request"]).read_text())
     assert resource(ns, "service", "inference")["spec"]["type"] == "ClusterIP"
     deployment = resource(ns, "deployment", "inference")
     container = deployment["spec"]["template"]["spec"]["containers"][0]
+    assert container["name"] == config["container"]
     image = container["image"]
     assert re.search(r"@sha256:[a-f0-9]{64}$", image)
     assert all(container["resources"][item][key] for item in ("requests", "limits") for key in ("cpu", "memory"))
@@ -413,7 +426,7 @@ def check(ns, config):
     environment = {entry["name"]: entry for entry in container["env"]}
     for key in ("MODEL_NAME", "MODEL_PATH"):
         assert environment[key]["valueFrom"]["configMapKeyRef"] == {"name": "inference-config", "key": key}
-    assert_version(ns, model, versions["server_version_before"], versions["model_version_before"], port)
+    assert_version(ns, model, INITIAL_VERSION, port)
     print("PASS two Ready replicas, pinned image, CPU/RAM resources and HTTP probes", flush=True)
 
     assert resource(ns, "persistentvolumeclaim", "inference-data")["status"]["phase"] == "Bound"
@@ -464,7 +477,7 @@ def check(ns, config):
         else:
             raise AssertionError("The old model name still resolves after ConfigMap rollout")
     set_model_name(ns, model)
-    assert_version(ns, model, versions["server_version_before"], versions["model_version_before"], port)
+    assert_version(ns, model, INITIAL_VERSION, port)
     print(f"PASS ConfigMap rename: {model} -> {changed_name} -> {model}", flush=True)
 
     pod_names = [pod["metadata"]["name"] for pod in ready_pods(ns)]
@@ -481,15 +494,16 @@ def check(ns, config):
                                    f"/v2/models/{model}/infer", example), model)
     print("PASS replacement Pod is Ready with the same model inode, hash and timestamp, Job execution unchanged", flush=True)
 
-    kubectl("set", "image", "deployment/inference", f"inference={versions['image']}", ns=ns)
+    kubectl("set", "image", "deployment/inference", f"{config['container']}={config['updateImage']}", ns=ns)
     rollout(ns)
-    assert_version(ns, model, versions["server_version_after"], versions["model_version_after"], port)
+    assert_version(ns, model, UPDATED_VERSION, port)
     kubectl("rollout", "undo", "deployment/inference", ns=ns)
     rollout(ns)
-    assert_version(ns, model, versions["server_version_before"], versions["model_version_before"], port)
-    print(f"PASS rollout and rollback: {versions['server_version_before']} -> {versions['server_version_after']} -> {versions['server_version_before']}", flush=True)
+    assert_version(ns, model, INITIAL_VERSION, port)
+    before, after = INITIAL_VERSION[0], UPDATED_VERSION[0]
+    print(f"PASS rollout and rollback: {before} -> {after} -> {before}", flush=True)
 
-    test_hpa(ns, image, pod_based_url, model, example, config["hpa"])
+    test_hpa(ns, image, pod_based_url, model, example)
 
 
 @contextmanager
@@ -512,6 +526,8 @@ def check_namespace(label):
 def main():
     config = yaml.safe_load((ROOT / "check.yaml").read_text())
     assert config["transport"] == "http"
+    assert config["hpa"] is True
+    assert set(config["db"]["keys"]) == {"POSTGRES_USER", "POSTGRES_PASSWORD"}
     assert kubectl("auth", "can-i", "*", "*", "--all-namespaces") == "yes"
     print("PASS current kubeconfig has cluster-wide administrative permissions", flush=True)
     with check_namespace("submission") as ns:
