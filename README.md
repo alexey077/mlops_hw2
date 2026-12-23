@@ -109,7 +109,7 @@ classify
 | +1 · HPA | Подтверждены события `SuccessfulRescale` и состояния HPA и Deployment при переходе `2 → 3 → 2`. |
 | +1 · PostgreSQL и Secret | С временным пользователем и паролем одна и та же картинка даёт `7 → 5 → 7` после смены и восстановления признака. |
 
-[Успешный прогон](https://github.com/alexey077/mlops_hw2/actions/runs/50887623737) · [Журнал проверок](https://github.com/alexey077/mlops_hw2/actions/runs/50887623737/artifacts/17475432682) · [Сценарий приёмки](tests/check_cluster.py).
+[Успешный прогон](https://github.com/alexey077/mlops_hw2/actions/runs/51414046203) · [Журнал проверок](https://github.com/alexey077/mlops_hw2/actions/runs/51414046203/artifacts/17695109812) · [Сценарий приёмки](tests/check_cluster.py).
 
 Этот же тест можно запустить на выбранном Kubernetes-контексте. Он создаёт два временных namespace и удаляет их после завершения.
 
