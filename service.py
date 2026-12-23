@@ -29,6 +29,7 @@ logger = logging.getLogger("uvicorn.error")
 class TensorSpec:
     name: str
     shape: tuple[int, ...]
+    datatype: str = "FP32"
 
     @classmethod
     def from_onnx(cls, value: onnx.ValueInfoProto) -> "TensorSpec":
@@ -39,7 +40,10 @@ class TensorSpec:
         return cls(value.name, shape)
 
     def metadata(self) -> dict[str, Any]:
-        return {"name": self.name, "datatype": "FP32", "shape": list(self.shape)}
+        return {"name": self.name, "datatype": self.datatype, "shape": list(self.shape)}
+
+
+DIGIT_OUTPUT = TensorSpec("predicted_digit", (1,), "INT64")
 
 
 class InferenceInput(BaseModel):
@@ -228,7 +232,7 @@ def model_metadata(request: Request, model_name: str, model_version: str | None 
         "versions": [MODEL_VERSION],
         "platform": "onnx_onnxv1",
         "inputs": [model.input.metadata()],
-        "outputs": [model.output.metadata()],
+        "outputs": [model.output.metadata(), DIGIT_OUTPUT.metadata()],
     }
 
 
@@ -243,8 +247,11 @@ def infer(
     model = get_model(request, model_name, model_version)
     if len(body.inputs) != 1:
         raise HTTPException(400, "Expected one input tensor")
-    if body.outputs and [output.name for output in body.outputs] != [model.output.name]:
-        raise HTTPException(400, f"Expected one output named {model.output.name}")
+    output_specs = {spec.name: spec for spec in (model.output, DIGIT_OUTPUT)}
+    output_names = [output.name for output in body.outputs] if body.outputs else list(output_specs)
+    unique_names = set(output_names)
+    if len(unique_names) != len(output_names) or not unique_names <= output_specs.keys():
+        raise HTTPException(400, f"Expected distinct outputs from {', '.join(output_specs)}")
     values = body.inputs[0].as_array(model.input)
     feature_id = (body.parameters or {}).get("feature_id")
     if feature_id is not None:
@@ -257,10 +264,14 @@ def infer(
     scores = model.predict(values)
     if not np.isfinite(scores).all():
         raise HTTPException(400, "Input values exceed the model's numerical range")
+    output_data = {
+        model.output.name: scores.ravel().tolist(),
+        DIGIT_OUTPUT.name: [int(np.argmax(scores))],
+    }
     response = {
         "model_name": MODEL_NAME,
         "model_version": MODEL_VERSION,
-        "outputs": [{**model.output.metadata(), "data": scores.ravel().tolist()}],
+        "outputs": [{**output_specs[name].metadata(), "data": output_data[name]} for name in output_names],
     }
     if body.id is not None:
         response["id"] = body.id
