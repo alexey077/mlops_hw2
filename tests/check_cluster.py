@@ -351,8 +351,10 @@ def test_hpa(ns, client_image, base, model, request):
 
 
 def wait_for_model_and_database(ns, feature):
-    kubectl("wait", "--for=condition=complete", "job/model-download", "--timeout=240s", ns=ns, timeout=250)
+    started = monotonic()
     rollout(ns)
+    print(f"PASS inference Deployment and ClusterIP endpoints ready in {monotonic() - started:.1f}s", flush=True)
+    kubectl("wait", "--for=condition=complete", "job/model-download", "--timeout=240s", ns=ns, timeout=250)
     rollout(ns, feature["deployment"])
 
 
